@@ -1,9 +1,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ReopenSurface } from "./client/reopen-surface";
 import { pendingReopen } from "./client/pending";
+import { startPollLoop } from "./client/poll-loop";
 import { listArchivedRpc, type ArchivedWorkspace } from "./shared/rpc";
 
 const REFRESH_INTERVAL_MS = 5_000;
+const MAX_BACKOFF_MS = 60_000;
 const SURFACE_ID = "reopen";
 
 /** The full path would make every workspace under a shared parent match the same query. */
@@ -57,19 +59,25 @@ export default function contribute(client: PluginClientContext) {
     items.set(entry.workspaceId, { signature, remove });
   };
 
-  const refresh = () =>
-    client
-      .rpc(listArchivedRpc, {})
-      .then(({ entries }) => {
-        if (!stopped) sync(entries);
-      })
-      .catch((error) => console.error("reopen-archived: could not list archived workspaces", error));
+  const stopPolling = startPollLoop({
+    intervalMs: REFRESH_INTERVAL_MS,
+    maxBackoffMs: MAX_BACKOFF_MS,
+    async run() {
+      const { entries } = await client.rpc(listArchivedRpc, {});
+      if (!stopped) sync(entries);
+    },
+    onError(error, isTransient) {
+      if (isTransient) {
+        console.warn("reopen-archived: transient failure listing archived workspaces", error);
+      } else {
+        console.error("reopen-archived: could not list archived workspaces", error);
+      }
+    },
+  });
 
-  void refresh();
-  const timer = setInterval(refresh, REFRESH_INTERVAL_MS);
   return () => {
     stopped = true;
-    clearInterval(timer);
+    stopPolling();
     items.forEach((item) => item.remove());
     items.clear();
     removeSurface();

@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { findArchivedWorkspace, listArchivedWorkspaces } from "./server/archive-store";
+import { findArchivedWorkspace, invalidateArchiveCache, listArchivedWorkspaces } from "./server/archive-store";
 import { restoreWorkspace, setAgentMode, unarchiveAgent } from "./server/daemon";
 import { listArchivedRpc, reopenRpc } from "./shared/rpc";
 
@@ -13,6 +13,7 @@ export default function contribute(server: PluginServerContext) {
       await unarchiveAgent(entry.agentId);
       if (entry.agentProvider === "claude") await setAgentMode(entry.agentId, "bypassPermissions");
     }
+    invalidateArchiveCache();
     return { workspaceId, agentId: entry.agentId };
   });
   return () => {};
