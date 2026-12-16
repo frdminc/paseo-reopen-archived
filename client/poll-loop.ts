@@ -25,22 +25,30 @@ export function isTransientTransportError(error: unknown): boolean {
 
 function errorSignature(error: unknown): string {
   if (error instanceof Error) return `${error.name}:${error.message}`;
+  if (error && typeof error === "object") {
+    const err = error as { name?: unknown; code?: unknown; message?: unknown };
+    const parts = [err.name, err.code, err.message]
+      .filter((part): part is string => typeof part === "string" && part.length > 0);
+    if (parts.length > 0) return parts.join(":");
+  }
   return String(error);
 }
 
 /**
  * Sequential poll loop: never overlaps in-flight requests, backs off exponentially on consecutive
- * failures, resets on success, and deduplicates repeated error logs.
+ * failures (1st failure waits baseIntervalMs, then doubles up to maxBackoffMs), resets on
+ * success, suppresses onError after stop(), and deduplicates repeated error logs.
  */
 export function startPollLoop(options: PollLoopOptions): () => void {
-  const baseIntervalMs = options.intervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
-  const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const baseIntervalMs = Math.max(0, options.intervalMs ?? DEFAULT_REFRESH_INTERVAL_MS);
+  const maxBackoffMs = Math.max(baseIntervalMs, options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
   const schedule = options.schedule ?? setTimeout;
   const cancel = options.cancel ?? clearTimeout;
 
   let stopped = false;
   let inFlight = false;
   let consecutiveFailures = 0;
+  let currentBackoffMs = baseIntervalMs;
   let lastLoggedError: string | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -59,14 +67,18 @@ export function startPollLoop(options: PollLoopOptions): () => void {
     try {
       await options.run();
       consecutiveFailures = 0;
+      currentBackoffMs = baseIntervalMs;
       lastLoggedError = null;
     } catch (error) {
       consecutiveFailures += 1;
-      nextDelay = Math.min(maxBackoffMs, baseIntervalMs * 2 ** (consecutiveFailures - 1));
-      const signature = errorSignature(error);
-      if (signature !== lastLoggedError) {
-        lastLoggedError = signature;
-        options.onError?.(error, isTransientTransportError(error));
+      nextDelay = consecutiveFailures === 1 ? baseIntervalMs : Math.min(maxBackoffMs, currentBackoffMs * 2);
+      currentBackoffMs = nextDelay;
+      if (!stopped) {
+        const signature = errorSignature(error);
+        if (signature !== lastLoggedError) {
+          lastLoggedError = signature;
+          options.onError?.(error, isTransientTransportError(error));
+        }
       }
     } finally {
       inFlight = false;

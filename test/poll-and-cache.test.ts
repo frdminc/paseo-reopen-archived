@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { startPollLoop, isTransientTransportError } from "../client/poll-loop";
-import { invalidateArchiveCache, listArchivedWorkspaces } from "../server/archive-store";
+import { startPollLoop, isTransientTransportError } from "../client/poll-loop.ts";
+import { invalidateArchiveCache, listArchivedWorkspaces } from "../server/archive-store.ts";
 
-test("poll loop never overlaps in-flight requests and backs off on failures", async () => {
+test("poll loop never overlaps in-flight requests, backs off on failures, and deduplicates errors", async () => {
   const scheduled: Array<{ fn: () => void; delayMs: number; cancelled: boolean }> = [];
   const errors: Array<{ error: unknown; isTransient: boolean }> = [];
   let calls = 0;
   let resolveFirst!: () => void;
-  let mode: "hang" | "fail-transient" | "fail-other" | "ok" = "hang";
+  let mode: "hang" | "fail-transient" | "fail-obj-a" | "fail-obj-b" | "fail-other" | "ok" = "hang";
 
   const stop = startPollLoop({
     intervalMs: 5_000,
@@ -26,6 +26,10 @@ test("poll loop never overlaps in-flight requests and backs off on failures", as
         const err = new Error("Transport not connected");
         err.name = "DaemonConnectionError";
         throw err;
+      } else if (mode === "fail-obj-a") {
+        throw { code: "DAEMON_REQUEST_TIMEOUT", message: "timeout a" };
+      } else if (mode === "fail-obj-b") {
+        throw { code: "OTHER_CODE", message: "other b" };
       } else if (mode === "fail-other") {
         throw new Error("Unexpected schema failure");
       }
@@ -74,22 +78,66 @@ test("poll loop never overlaps in-flight requests and backs off on failures", as
   await new Promise((r) => setImmediate(r));
   assert.equal(scheduled[4].delayMs, 20_000, "backoff must cap at maxBackoffMs");
 
-  // A different non-transient error logs once with isTransient=false.
-  mode = "fail-other";
+  // Distinct plain-object errors do not collide in errorSignature deduplication.
+  mode = "fail-obj-a";
   scheduled[4].fn();
   await new Promise((r) => setImmediate(r));
   assert.equal(errors.length, 2);
-  assert.equal(errors[1].isTransient, false);
+  assert.equal(errors[1].isTransient, true);
+
+  mode = "fail-obj-b";
+  scheduled[5].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(errors.length, 3);
+  assert.equal(errors[2].isTransient, false);
+
+  // A non-transient Error logs once with isTransient=false.
+  mode = "fail-other";
+  scheduled[6].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(errors.length, 4);
+  assert.equal(errors[3].isTransient, false);
 
   // Recovery resets delay back to base 5s and clears deduplication state.
   mode = "ok";
-  scheduled[5].fn();
+  scheduled[7].fn();
   await new Promise((r) => setImmediate(r));
-  assert.equal(scheduled[6].delayMs, 5_000);
+  assert.equal(scheduled[8].delayMs, 5_000);
 
   // Stopping cancels the pending timer.
   stop();
-  assert.equal(scheduled[6].cancelled, true);
+  assert.equal(scheduled[8].cancelled, true);
+});
+
+test("stop() while run() is in-flight suppresses rescheduling and post-stop onError", async () => {
+  const scheduled: Array<unknown> = [];
+  const errors: Array<unknown> = [];
+  let rejectInFlight!: (err: Error) => void;
+
+  const stop = startPollLoop({
+    intervalMs: 5_000,
+    async run() {
+      await new Promise<void>((_, reject) => {
+        rejectInFlight = reject;
+      });
+    },
+    onError(error) {
+      errors.push(error);
+    },
+    schedule(fn, delayMs) {
+      const entry = { fn, delayMs };
+      scheduled.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    },
+    cancel() {},
+  });
+
+  stop();
+  rejectInFlight(new Error("Transport closed"));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(scheduled.length, 0, "must not reschedule after stop()");
+  assert.equal(errors.length, 0, "must not invoke onError after stop()");
 });
 
 test("isTransientTransportError classifies connection/timeout errors accurately", () => {
@@ -100,7 +148,7 @@ test("isTransientTransportError classifies connection/timeout errors accurately"
   assert.equal(isTransientTransportError(new Error("Invalid JSON")), false);
 });
 
-test("listArchivedWorkspaces coalesces concurrent calls, caches unchanged files, and skips malformed JSON", async () => {
+test("listArchivedWorkspaces coalesces concurrent calls, caches unchanged/0-byte/malformed files, and handles invalidation", async () => {
   const dir = await mkdtemp(join(tmpdir(), "reopen-archived-test-"));
   const prevHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = dir;
@@ -133,8 +181,9 @@ test("listArchivedWorkspaces coalesces concurrent calls, caches unchanged files,
         provider: "claude",
       }),
     );
-    // Corrupt mid-write file should not break the whole scan.
+    // Corrupt and 0-byte files must not break the scan or defeat cache reuse.
     await writeFile(join(dir, "agents", "dir-a", "corrupt.json"), "{not-json");
+    await writeFile(join(dir, "agents", "dir-a", "empty.json"), "");
 
     // Concurrent calls share the exact same in-flight promise.
     const p1 = listArchivedWorkspaces();
@@ -150,7 +199,14 @@ test("listArchivedWorkspaces coalesces concurrent calls, caches unchanged files,
     const r3 = await listArchivedWorkspaces();
     assert.strictEqual(r3, r1);
 
-    // Updating an agent file invalidates the file cache and reflects the newer agent.
+    // Invalidation while a scan is in flight detaches the stale scan and prevents clobbering.
+    const staleScan = listArchivedWorkspaces();
+    invalidateArchiveCache(dir);
+    const freshScan = listArchivedWorkspaces();
+    assert.notStrictEqual(freshScan, staleScan);
+    await Promise.all([staleScan, freshScan]);
+
+    // Adding a newer archived agent file updates the result.
     await new Promise((r) => setTimeout(r, 20));
     await writeFile(
       join(dir, "agents", "dir-a", "a2.json"),
@@ -166,12 +222,19 @@ test("listArchivedWorkspaces coalesces concurrent calls, caches unchanged files,
     assert.equal(r4[0].agentId, "agent-2");
     assert.equal(r4[0].agentProvider, "codex");
 
-    // Explicit invalidateArchiveCache forces a fresh result build.
-    invalidateArchiveCache(dir);
-    const r5 = await listArchivedWorkspaces();
-    assert.notStrictEqual(r5, r4);
-    assert.deepEqual(r5, r4);
+    // Transitioning workspaces.json to empty archives returns [].
+    await new Promise((r) => setTimeout(r, 20));
+    await writeFile(
+      join(dir, "projects", "workspaces.json"),
+      JSON.stringify([{ workspaceId: "wks_active", cwd: "/tmp/proj-b", title: "Active" }]),
+    );
+    assert.deepEqual(await listArchivedWorkspaces(), []);
+
+    // Missing workspaces.json returns [] cleanly.
+    await unlink(join(dir, "projects", "workspaces.json"));
+    assert.deepEqual(await listArchivedWorkspaces(), []);
   } finally {
+    invalidateArchiveCache(dir);
     if (prevHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevHome;
     await rm(dir, { recursive: true, force: true });

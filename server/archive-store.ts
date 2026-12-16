@@ -15,6 +15,7 @@ const WorkspaceRecordSchema = z.object({
   title: z.string().nullish(),
   archivedAt: z.string().nullish(),
 });
+type WorkspaceRecord = z.infer<typeof WorkspaceRecordSchema>;
 
 const AgentRecordSchema = z.object({
   id: z.string(),
@@ -33,8 +34,11 @@ interface CachedAgentFile {
 }
 
 interface HomeCache {
+  generation: number;
+  workspacesStamp: string | null;
+  archivedWorkspaces: WorkspaceRecord[];
   agentFiles: Map<string, CachedAgentFile>;
-  lastSignature: string | null;
+  lastResultSignature: string | null;
   lastResult: ArchivedWorkspace[];
 }
 
@@ -45,8 +49,11 @@ function getHomeCache(home: string): HomeCache {
   let cache = cachesByHome.get(home);
   if (!cache) {
     cache = {
+      generation: 0,
+      workspacesStamp: null,
+      archivedWorkspaces: [],
       agentFiles: new Map(),
-      lastSignature: null,
+      lastResultSignature: null,
       lastResult: [],
     };
     cachesByHome.set(home, cache);
@@ -54,18 +61,30 @@ function getHomeCache(home: string): HomeCache {
   return cache;
 }
 
-/** Drop cached scan results for a Paseo home (e.g. immediately after reopening a workspace). */
+/**
+ * Invalidate cached scan state and detach any in-flight scan for `home` so a subsequent
+ * `listArchivedWorkspaces()` starts fresh and stale scans cannot clobber the cache.
+ */
 export function invalidateArchiveCache(home = paseoHome()): void {
   const cache = cachesByHome.get(home);
-  if (cache) cache.lastSignature = null;
+  if (cache) {
+    cache.generation += 1;
+    cache.workspacesStamp = null;
+    cache.archivedWorkspaces = [];
+    cache.agentFiles.clear();
+    cache.lastResultSignature = null;
+    cache.lastResult = [];
+  }
+  inFlightByHome.delete(home);
 }
 
 /**
  * The daemon API only lists active workspaces, so archived ones are read from the daemon's own
  * registry files. Read-only: every change goes through daemon requests.
  *
- * Concurrent callers share one in-flight scan, unchanged agent JSON files are served from an
- * `(mtimeMs, size)` cache, and unchanged directory/file metadata short-circuits rescanning.
+ * Concurrent callers share one in-flight scan per Paseo home, `workspaces.json` is cached by
+ * `(mtimeMs, size)` (avoiding `agents/` traversal when nothing is archived), and unchanged agent
+ * JSON files are served from an `(mtimeMs, size)` cache instead of re-read/re-parsed every poll.
  */
 export function listArchivedWorkspaces(): Promise<ArchivedWorkspace[]> {
   const home = paseoHome();
@@ -81,12 +100,44 @@ export function listArchivedWorkspaces(): Promise<ArchivedWorkspace[]> {
 
 async function scanArchivedWorkspaces(home: string): Promise<ArchivedWorkspace[]> {
   const cache = getHomeCache(home);
+  const startGen = cache.generation;
   const workspacesPath = join(home, "projects", "workspaces.json");
-  const wsStat = await stat(workspacesPath).catch(() => null);
+  const wsStat = await stat(workspacesPath).catch((error: NodeJS.ErrnoException) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+
   if (!wsStat) {
-    cache.lastSignature = null;
-    cache.lastResult = [];
-    cache.agentFiles.clear();
+    if (cache.generation === startGen) {
+      cache.workspacesStamp = null;
+      cache.archivedWorkspaces = [];
+      cache.agentFiles.clear();
+      cache.lastResultSignature = null;
+      cache.lastResult = [];
+    }
+    return [];
+  }
+
+  const wsStamp = `${wsStat.mtimeMs}:${wsStat.size}`;
+  let archived: WorkspaceRecord[];
+  if (cache.generation === startGen && cache.workspacesStamp === wsStamp) {
+    archived = cache.archivedWorkspaces;
+  } else {
+    const raw = await readFile(workspacesPath, "utf8");
+    const workspaces = z.array(WorkspaceRecordSchema.passthrough()).parse(JSON.parse(raw));
+    archived = workspaces.filter((workspace) => Boolean(workspace.archivedAt));
+    if (cache.generation === startGen) {
+      cache.workspacesStamp = wsStamp;
+      cache.archivedWorkspaces = archived;
+    }
+  }
+
+  // Skip touching `agents/` entirely when no workspaces are archived.
+  if (archived.length === 0) {
+    if (cache.generation === startGen) {
+      cache.lastResultSignature = `empty:${wsStamp}`;
+      cache.lastResult = [];
+    }
     return [];
   }
 
@@ -96,28 +147,16 @@ async function scanArchivedWorkspaces(home: string): Promise<ArchivedWorkspace[]
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  const dirStamps = await Promise.all(
-    agentDirs.map(async (dir) => {
-      const s = await stat(join(agentsRoot, dir)).catch(() => null);
-      return `${dir}:${s ? s.mtimeMs : -1}`;
-    }),
+
+  const useCache = cache.generation === startGen;
+  const { records: agents, changed } = await readAgentRecordsCached(
+    agentsRoot,
+    agentDirs,
+    useCache ? cache.agentFiles : new Map<string, CachedAgentFile>(),
   );
 
-  // Fast path: if workspaces.json and every agents/* directory mtime are unchanged,
-  // check individual file stats only when needed; since agent file creates/renames/updates
-  // bump either workspaces.json or file mtime, re-verify cached file mtimes cheaply below.
-  const raw = await readFile(workspacesPath, "utf8").catch(() => "[]");
-  const workspaces = z.array(WorkspaceRecordSchema.passthrough()).parse(JSON.parse(raw));
-  const archived = workspaces.filter((workspace) => workspace.archivedAt);
-  if (archived.length === 0) {
-    cache.lastSignature = `empty:${wsStat.mtimeMs}:${wsStat.size}`;
-    cache.lastResult = [];
-    return [];
-  }
-
-  const { records: agents, changed } = await readAgentRecordsCached(agentsRoot, agentDirs, cache);
-  const wsSignature = `${wsStat.mtimeMs}:${wsStat.size}|${dirStamps.join(",")}`;
-  if (changed === 0 && cache.lastSignature === wsSignature) {
+  const resultSignature = `${wsStamp}|${agentDirs.join(",")}`;
+  if (cache.generation === startGen && changed === 0 && cache.lastResultSignature === resultSignature) {
     return cache.lastResult;
   }
 
@@ -135,8 +174,10 @@ async function scanArchivedWorkspaces(home: string): Promise<ArchivedWorkspace[]
     })
     .sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
 
-  cache.lastSignature = wsSignature;
-  cache.lastResult = result;
+  if (cache.generation === startGen) {
+    cache.lastResultSignature = resultSignature;
+    cache.lastResult = result;
+  }
   return result;
 }
 
@@ -156,7 +197,7 @@ function mainArchivedAgent(agents: AgentRecord[], workspaceId: string): AgentRec
 async function readAgentRecordsCached(
   root: string,
   directories: string[],
-  cache: HomeCache,
+  agentFiles: Map<string, CachedAgentFile>,
 ): Promise<{ records: AgentRecord[]; changed: number }> {
   const seen = new Set<string>();
   const records: AgentRecord[] = [];
@@ -167,11 +208,11 @@ async function readAgentRecordsCached(
     const files = (await readdir(dirPath).catch(() => [] as string[])).filter((name) => name.endsWith(".json"));
     for (const file of files) {
       const fullPath = join(dirPath, file);
-      seen.add(fullPath);
       const fileStat = await stat(fullPath).catch(() => null);
       if (!fileStat) continue;
+      seen.add(fullPath);
 
-      const cached = cache.agentFiles.get(fullPath);
+      const cached = agentFiles.get(fullPath);
       if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
         if (cached.record) records.push(cached.record);
         continue;
@@ -179,7 +220,7 @@ async function readAgentRecordsCached(
 
       changed += 1;
       const raw = await readFile(fullPath, "utf8").catch(() => null);
-      if (!raw) continue;
+      if (raw === null) continue;
       let parsedRecord: AgentRecord | null = null;
       try {
         const parsed = AgentRecordSchema.passthrough().safeParse(JSON.parse(raw));
@@ -187,10 +228,10 @@ async function readAgentRecordsCached(
           parsedRecord = parsed.data;
         }
       } catch {
-        // Cache malformed/mid-write JSON at its current (mtimeMs, size) so we don't re-read
-        // unchanged corrupt files on every poll, while still picking up writes that update it.
+        // Cache malformed/empty/mid-write JSON at its current (mtimeMs, size) so unchanged
+        // bad files are not re-read every poll, while subsequent writes re-trigger parsing.
       }
-      cache.agentFiles.set(fullPath, {
+      agentFiles.set(fullPath, {
         mtimeMs: fileStat.mtimeMs,
         size: fileStat.size,
         record: parsedRecord,
@@ -199,9 +240,9 @@ async function readAgentRecordsCached(
     }
   }
 
-  for (const key of cache.agentFiles.keys()) {
+  for (const key of agentFiles.keys()) {
     if (!seen.has(key)) {
-      cache.agentFiles.delete(key);
+      agentFiles.delete(key);
       changed += 1;
     }
   }

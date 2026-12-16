@@ -8,13 +8,16 @@ export default function contribute(server: PluginServerContext) {
   server.handle(reopenRpc, async ({ workspaceId }) => {
     const entry = await findArchivedWorkspace(workspaceId);
     if (!entry) throw new Error("This workspace is no longer archived");
-    await restoreWorkspace(workspaceId);
-    if (entry.agentId) {
-      await unarchiveAgent(entry.agentId);
-      if (entry.agentProvider === "claude") await setAgentMode(entry.agentId, "bypassPermissions");
+    try {
+      await restoreWorkspace(workspaceId);
+      if (entry.agentId) {
+        await unarchiveAgent(entry.agentId);
+        if (entry.agentProvider === "claude") await setAgentMode(entry.agentId, "bypassPermissions");
+      }
+      return { workspaceId, agentId: entry.agentId };
+    } finally {
+      invalidateArchiveCache();
     }
-    invalidateArchiveCache();
-    return { workspaceId, agentId: entry.agentId };
   });
   return () => {};
 }
